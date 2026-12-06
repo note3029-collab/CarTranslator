@@ -8,7 +8,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.os.ParcelFileDescriptor
+import java.io.IOException
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -60,6 +70,21 @@ class TranslatorService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var running = false
     private var mutedNotif = false
+
+    // --- โหมดไม่ขัดเพลง ---
+    private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val speechAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) // แบบเดียวกับ Google Maps
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private val duckRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        .setAudioAttributes(speechAttrs)
+        .build()
+    @Volatile private var micRunning = false
+    private var micThread: Thread? = null
+    private var pipeSupported = true
+    private var pipeFailures = 0
+    private var lastWasPipe = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -171,6 +196,7 @@ class TranslatorService : Service() {
     private fun initTts() {
         tts = TextToSpeech(this) { st ->
             ttsReady = st == TextToSpeech.SUCCESS
+            tts?.setAudioAttributes(speechAttrs)
             if (ttsReady) {
                 val r = tts?.isLanguageAvailable(TH) ?: TextToSpeech.LANG_NOT_SUPPORTED
                 if (r < TextToSpeech.LANG_AVAILABLE) {
@@ -181,9 +207,9 @@ class TranslatorService : Service() {
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
-            override fun onDone(id: String?) { scope.launch { if (running) startListening() } }
+            override fun onDone(id: String?) { abandonDuck(); scope.launch { if (running) startListening() } }
             @Deprecated("Deprecated in Java")
-            override fun onError(id: String?) { scope.launch { if (running) startListening() } }
+            override fun onError(id: String?) { abandonDuck(); scope.launch { if (running) startListening() } }
         })
     }
 
@@ -191,6 +217,8 @@ class TranslatorService : Service() {
         val t = tts
         if (t == null || !ttsReady) { startListening(); return }
         t.language = locale
+        // ลดเสียงเพลงลงชั่วคราวระหว่างพูดคำแปล (ไม่หยุดเพลง) แล้วคืนเสียงเมื่อพูดจบ
+        audioManager.requestAudioFocus(duckRequest)
         ConversationRepo.status.value = Status.SPEAKING
         // ปิดไมค์ระหว่างพูด เพื่อไม่ให้แอปได้ยินเสียงตัวเองแล้วแปลวนซ้ำ
         t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "utt-${System.nanoTime()}")
@@ -198,7 +226,78 @@ class TranslatorService : Service() {
 
     // ---------- รู้จำเสียง ----------
 
-    private fun buildIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    private fun abandonDuck() {
+        audioManager.abandonAudioFocusRequest(duckRequest)
+    }
+
+    private fun usePipe() = Build.VERSION.SDK_INT >= 33 &&
+        ConversationRepo.musicFriendly.value && pipeSupported
+
+    /**
+     * อัดเสียงจากไมค์เอง แล้วส่งต่อให้ตัวรู้จำเสียงผ่าน pipe
+     * ตัวรู้จำเสียงจึงไม่ต้องเปิดไมค์เอง และไม่ไปสั่งหยุดเพลงของแอปอื่น
+     * แถมเปิดตัวตัดเสียงสะท้อน/เสียงรบกวน เพื่อลดเสียงเพลงที่เข้าไมค์
+     */
+    @SuppressLint("MissingPermission")
+    private fun startMicPipe(): ParcelFileDescriptor? {
+        stopMicPipe()
+        val rate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val ar = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf, 6400) * 2
+            )
+        } catch (e: Exception) { return null }
+        if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return null }
+
+        val aec = if (AcousticEchoCanceler.isAvailable())
+            AcousticEchoCanceler.create(ar.audioSessionId)?.apply { enabled = true } else null
+        val ns = if (NoiseSuppressor.isAvailable())
+            NoiseSuppressor.create(ar.audioSessionId)?.apply { enabled = true } else null
+
+        val pipe = ParcelFileDescriptor.createPipe()
+        val readSide = pipe[0]
+        val out = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+        try { ar.startRecording() } catch (e: Exception) {
+            ar.release(); readSide.close(); out.close(); return null
+        }
+        micRunning = true
+        micThread = Thread {
+            val buf = ByteArray(3200) // 100ms
+            try {
+                while (micRunning) {
+                    val n = ar.read(buf, 0, buf.size)
+                    if (n > 0) out.write(buf, 0, n)
+                }
+            } catch (_: IOException) {
+                // ตัวรู้จำเสียงปิด pipe แล้ว = จบประโยค
+            } finally {
+                try { out.close() } catch (_: IOException) {}
+                try { ar.stop() } catch (_: Exception) {}
+                aec?.release(); ns?.release()
+                ar.release()
+            }
+        }.apply { name = "mic-pipe"; start() }
+        return readSide
+    }
+
+    private fun stopMicPipe() {
+        micRunning = false
+        micThread?.join(300)
+        micThread = null
+    }
+
+    private fun buildIntent(pfd: ParcelFileDescriptor? = null): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        if (pfd != null && Build.VERSION.SDK_INT >= 33) {
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+        }
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
@@ -242,7 +341,15 @@ class TranslatorService : Service() {
         ConversationRepo.status.value = Status.LISTENING
         ConversationRepo.partial.value = ""
         try {
-            r.startListening(buildIntent())
+            if (usePipe()) {
+                val pfd = startMicPipe()
+                lastWasPipe = pfd != null
+                r.startListening(buildIntent(pfd))
+                pfd?.close() // ระบบสำเนา fd ไปให้ตัวรู้จำเสียงแล้ว
+            } else {
+                lastWasPipe = false
+                r.startListening(buildIntent())
+            }
         } catch (e: Exception) {
             Log.w(TAG, "startListening failed", e)
             restartSoon(800, recreate = true)
@@ -262,7 +369,7 @@ class TranslatorService : Service() {
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() { pipeFailures = 0 }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
@@ -274,6 +381,8 @@ class TranslatorService : Service() {
         }
 
         override fun onResults(results: Bundle?) {
+            stopMicPipe()
+            pipeFailures = 0
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
             val detected = if (Build.VERSION.SDK_INT >= 34)
@@ -284,6 +393,18 @@ class TranslatorService : Service() {
         }
 
         override fun onError(error: Int) {
+            stopMicPipe()
+            // ถ้าเครื่องไม่รองรับการส่งเสียงผ่าน pipe ให้กลับไปใช้แบบเดิม
+            if (lastWasPipe && (error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_AUDIO ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                    error == SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT)) {
+                if (++pipeFailures >= 3) {
+                    pipeSupported = false
+                    ConversationRepo.message.value =
+                        "เครื่องนี้ไม่รองรับโหมดไม่ขัดเพลงเต็มรูปแบบ เพลงอาจหยุดชั่วขณะตอนเริ่มฟัง"
+                }
+            }
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartSoon(100)
@@ -339,6 +460,8 @@ class TranslatorService : Service() {
 
     override fun onDestroy() {
         running = false
+        stopMicPipe()
+        abandonDuck()
         scope.cancel()
         recognizer?.destroy()
         recognizer = null

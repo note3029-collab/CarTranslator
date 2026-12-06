@@ -73,6 +73,7 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
     val message by ConversationRepo.message.collectAsStateWithLifecycle()
     val speak by ConversationRepo.speakAloud.collectAsStateWithLifecycle()
     val mode by ConversationRepo.mode.collectAsStateWithLifecycle()
+    val musicFriendly by ConversationRepo.musicFriendly.collectAsStateWithLifecycle()
     val active = status == Status.LISTENING || status == Status.SPEAKING || status == Status.PREPARING
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
@@ -108,6 +109,11 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
                         label = { Text(label) }
                     )
                 }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Text("🎵 ไม่ขัดเพลง YouTube", color = Color.White, modifier = Modifier.weight(1f))
+            Switch(checked = musicFriendly, onCheckedChange = { ConversationRepo.musicFriendly.value = it })
         }
 
         // ข้อความที่กำลังได้ยิน

@@ -23,6 +23,8 @@ object ConversationRepo {
     val message = MutableStateFlow("")
     val speakAloud = MutableStateFlow(true)
     val mode = MutableStateFlow(Mode.AUTO)
+    /** ไม่ขัดเพลง: ไม่ให้ตัวฟังเสียงไปหยุดเพลง YouTube และลดเสียงเพลงลงแค่ตอนพูดคำแปล */
+    val musicFriendly = MutableStateFlow(true)
 
     fun add(line: Line) = lines.update { (it + line).takeLast(200) }
     fun clear() { lines.value = emptyList() }

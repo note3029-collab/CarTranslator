@@ -1,7 +1,10 @@
 name: Build APK
 on:
   push:
+    branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,3 +22,13 @@ jobs:
         with:
           name: CarTranslator-apk
           path: app/build/outputs/apk/debug/*.apk
+      - name: Publish APK to apk branch
+        run: |
+          mkdir out && cp app/build/outputs/apk/debug/app-debug.apk out/CarTranslator.apk
+          cd out
+          git init -q -b apk
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add CarTranslator.apk
+          git commit -qm "APK from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}" apk

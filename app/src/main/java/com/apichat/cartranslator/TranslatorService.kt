@@ -1,0 +1,356 @@
+package com.apichat.cartranslator
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import java.util.Locale
+
+/**
+ * Foreground Service ที่ฟังเสียงวนไปเรื่อย ๆ -> แปล -> อ่านออกเสียง
+ * ยังทำงานต่อได้แม้จะล็อกจอหรือสลับไปแอปอื่น (มีแจ้งเตือนค้างไว้ตลอด)
+ */
+class TranslatorService : Service() {
+
+    companion object {
+        private const val TAG = "CarTranslator"
+        private const val CHANNEL = "translator"
+        private const val NOTIF_ID = 1
+        const val ACTION_STOP = "stop"
+        private val THAI_CHARS = Regex("[฀-๿]")
+        private val TH = Locale("th", "TH")
+        private val EN = Locale.US
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private lateinit var enToTh: Translator
+    private lateinit var thToEn: Translator
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var running = false
+    private var mutedNotif = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (running) return START_STICKY
+        running = true
+
+        startAsForeground()
+        acquireWakeLock()
+        muteRecognizerBeep()
+        initTts()
+
+        ConversationRepo.status.value = Status.PREPARING
+        ConversationRepo.message.value = "กำลังเตรียมโมเดลแปลภาษา (ครั้งแรกต้องใช้เน็ต ~60MB)…"
+
+        scope.launch {
+            try {
+                prepareTranslators()
+                ConversationRepo.message.value = ""
+                startListening()
+            } catch (e: Exception) {
+                fail("ดาวน์โหลดโมเดลแปลไม่สำเร็จ: ${e.message}")
+            }
+        }
+        return START_STICKY
+    }
+
+    // ---------- Foreground / ระบบ ----------
+
+    private fun startAsForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "กำลังแปล", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val openApp = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, TranslatorService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif: Notification = NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("แปลในรถ กำลังฟังอยู่")
+            .setContentText("ไทย ⇄ อังกฤษ")
+            .setContentIntent(openApp)
+            .addAction(0, "หยุด", stop)
+            .setOngoing(true)
+            .build()
+        ServiceCompat.startForeground(
+            this, NOTIF_ID, notif,
+            if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+        )
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarTranslator:listen").apply {
+            acquire(4 * 60 * 60 * 1000L) // สูงสุด 4 ชั่วโมงต่อครั้ง
+        }
+    }
+
+    /** SpeechRecognizer จะส่งเสียง "ติ๊ง" ทุกครั้งที่เริ่มฟังใหม่ ปิดเสียงไว้ระหว่างใช้งาน */
+    private fun muteRecognizerBeep() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+            mutedNotif = true
+        } catch (e: SecurityException) {
+            // บางเครื่องไม่ให้ปรับถ้าเปิดโหมดห้ามรบกวนอยู่ ก็ข้ามไป
+        }
+    }
+
+    private fun unmuteBeep() {
+        if (!mutedNotif) return
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+        } catch (_: SecurityException) { }
+    }
+
+    // ---------- แปลภาษา (ML Kit บนเครื่อง) ----------
+
+    private suspend fun prepareTranslators() {
+        enToTh = Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(TranslateLanguage.ENGLISH)
+                .setTargetLanguage(TranslateLanguage.THAI).build()
+        )
+        thToEn = Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(TranslateLanguage.THAI)
+                .setTargetLanguage(TranslateLanguage.ENGLISH).build()
+        )
+        val cond = DownloadConditions.Builder().build() // อนุญาตให้ใช้เน็ตมือถือได้
+        enToTh.downloadModelIfNeeded(cond).await()
+        thToEn.downloadModelIfNeeded(cond).await()
+    }
+
+    // ---------- อ่านออกเสียง ----------
+
+    private fun initTts() {
+        tts = TextToSpeech(this) { st ->
+            ttsReady = st == TextToSpeech.SUCCESS
+            if (ttsReady) {
+                val r = tts?.isLanguageAvailable(TH) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                if (r < TextToSpeech.LANG_AVAILABLE) {
+                    ConversationRepo.message.value =
+                        "เครื่องยังไม่มีเสียงอ่านภาษาไทย: ตั้งค่า > การช่วยเหลือพิเศษ > เอาต์พุตการอ่านออกเสียง > ติดตั้งภาษาไทย"
+                }
+            }
+        }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) { scope.launch { if (running) startListening() } }
+            @Deprecated("Deprecated in Java")
+            override fun onError(id: String?) { scope.launch { if (running) startListening() } }
+        })
+    }
+
+    private fun speak(text: String, locale: Locale) {
+        val t = tts
+        if (t == null || !ttsReady) { startListening(); return }
+        t.language = locale
+        ConversationRepo.status.value = Status.SPEAKING
+        // ปิดไมค์ระหว่างพูด เพื่อไม่ให้แอปได้ยินเสียงตัวเองแล้วแปลวนซ้ำ
+        t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "utt-${System.nanoTime()}")
+    }
+
+    // ---------- รู้จำเสียง ----------
+
+    private fun buildIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+
+        when (ConversationRepo.mode.value) {
+            Mode.THAI -> putExtra(RecognizerIntent.EXTRA_LANGUAGE, "th-TH")
+            Mode.ENGLISH -> putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+            Mode.AUTO -> {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "th-TH")
+                // Google recognizer รองรับการฟังหลายภาษาพร้อมกัน
+                putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf("en-US"))
+                if (Build.VERSION.SDK_INT >= 34) {
+                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                    putStringArrayListExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
+                        arrayListOf("th-TH", "en-US")
+                    )
+                }
+            }
+        }
+    }
+
+    private fun ensureRecognizer(): SpeechRecognizer? {
+        if (recognizer == null) {
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                fail("เครื่องนี้ไม่มีบริการรู้จำเสียง (ติดตั้ง/อัปเดตแอป Google)")
+                return null
+            }
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(listener)
+            }
+        }
+        return recognizer
+    }
+
+    private fun startListening() {
+        if (!running) return
+        val r = ensureRecognizer() ?: return
+        ConversationRepo.status.value = Status.LISTENING
+        ConversationRepo.partial.value = ""
+        try {
+            r.startListening(buildIntent())
+        } catch (e: Exception) {
+            Log.w(TAG, "startListening failed", e)
+            restartSoon(800, recreate = true)
+        }
+    }
+
+    private fun restartSoon(ms: Long, recreate: Boolean = false) {
+        scope.launch {
+            if (recreate) {
+                recognizer?.destroy()
+                recognizer = null
+            }
+            delay(ms)
+            if (running) startListening()
+        }
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()?.let { ConversationRepo.partial.value = it }
+        }
+
+        override fun onResults(results: Bundle?) {
+            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()?.trim().orEmpty()
+            val detected = if (Build.VERSION.SDK_INT >= 34)
+                results?.getString(SpeechRecognizer.DETECTED_LANGUAGE) else null
+            ConversationRepo.partial.value = ""
+            if (text.isBlank()) { startListening(); return }
+            handleSpeech(text, detected)
+        }
+
+        override fun onError(error: Int) {
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartSoon(100)
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                SpeechRecognizer.ERROR_CLIENT -> restartSoon(600, recreate = true)
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_SERVER -> {
+                    ConversationRepo.message.value = "สัญญาณเน็ตไม่ดี กำลังลองใหม่…"
+                    restartSoon(1500, recreate = true)
+                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    fail("ไม่ได้รับสิทธิ์ใช้ไมโครโฟน")
+                else -> restartSoon(1000, recreate = true)
+            }
+        }
+    }
+
+    // ---------- ประมวลผลประโยค ----------
+
+    private fun handleSpeech(text: String, detectedLang: String?) {
+        val isThai = when (ConversationRepo.mode.value) {
+            Mode.THAI -> true
+            Mode.ENGLISH -> false
+            Mode.AUTO -> when {
+                detectedLang?.startsWith("th") == true -> true
+                detectedLang?.startsWith("en") == true -> false
+                else -> THAI_CHARS.containsMatchIn(text) // ดูจากตัวอักษรไทยในข้อความ
+            }
+        }
+        scope.launch {
+            try {
+                val translated = (if (isThai) thToEn else enToTh).translate(text).await()
+                ConversationRepo.add(Line(text, translated, fromThai = isThai))
+                ConversationRepo.message.value = ""
+                if (ConversationRepo.speakAloud.value) {
+                    speak(translated, if (isThai) EN else TH)
+                } else {
+                    startListening()
+                }
+            } catch (e: Exception) {
+                ConversationRepo.message.value = "แปลไม่สำเร็จ: ${e.message}"
+                startListening()
+            }
+        }
+    }
+
+    private fun fail(msg: String) {
+        ConversationRepo.message.value = msg
+        ConversationRepo.status.value = Status.ERROR
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        running = false
+        scope.cancel()
+        recognizer?.destroy()
+        recognizer = null
+        tts?.stop(); tts?.shutdown()
+        if (::enToTh.isInitialized) enToTh.close()
+        if (::thToEn.isInitialized) thToEn.close()
+        wakeLock?.let { if (it.isHeld) it.release() }
+        unmuteBeep()
+        if (ConversationRepo.status.value != Status.ERROR) {
+            ConversationRepo.status.value = Status.STOPPED
+        }
+        ConversationRepo.partial.value = ""
+        super.onDestroy()
+    }
+}

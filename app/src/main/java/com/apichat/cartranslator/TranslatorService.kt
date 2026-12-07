@@ -18,6 +18,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.ParcelFileDescriptor
+import android.view.KeyEvent
 import java.io.IOException
 import android.os.Build
 import android.os.Bundle
@@ -90,7 +91,6 @@ class TranslatorService : Service() {
         .build()
     @Volatile private var micRunning = false
     private var micThread: Thread? = null
-    private var pipeSupported = true
     private var pipeFailures = 0
     private var lastWasPipe = false
     @Volatile private var offlineReady = false
@@ -251,8 +251,59 @@ class TranslatorService : Service() {
         audioManager.abandonAudioFocusRequest(duckRequest)
     }
 
-    private fun usePipe() = Build.VERSION.SDK_INT >= 33 &&
-        ConversationRepo.musicFriendly.value && pipeSupported
+    /**
+     * วิธีฟังเสียง เรียงจากไม่ขัดเพลงมากสุด -> น้อยสุด
+     * แอปจะเช็กเองว่าเพลงหยุดไหม ถ้าหยุดจะขยับไปวิธีถัดไปอัตโนมัติ
+     */
+    private enum class Engine(val label: String) {
+        ON_DEVICE("ฟังบนเครื่อง"),
+        CLOUD_PIPE("ฟังออนไลน์ (ส่งเสียงเอง)"),
+        CLOUD_RESUME("ฟังออนไลน์ + สั่งเล่นเพลงต่อ"),
+        CLOUD("ฟังออนไลน์ปกติ (เพลงอาจหยุด)")
+    }
+
+    private fun engineCandidates(): List<Engine> = buildList {
+        if (!ConversationRepo.musicFriendly.value) { add(Engine.CLOUD); return@buildList }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(this@TranslatorService) &&
+            !onDeviceBroken) add(Engine.ON_DEVICE)
+        if (Build.VERSION.SDK_INT >= 33) add(Engine.CLOUD_PIPE)
+        add(Engine.CLOUD_RESUME)
+        add(Engine.CLOUD)
+    }
+
+    private var engineIndex = 0
+    private var onDeviceBroken = false
+    private var recognizerEngine: Engine? = null
+    private var lastMusicFriendly = true
+    private var musicWasActive = false
+    private var pauseStrikes = 0
+    private var resumeUsedThisCycle = false
+    private var cycleStart = 0L
+    private var quickFailsAfterResume = 0
+
+    private fun currentEngine(): Engine {
+        if (lastMusicFriendly != ConversationRepo.musicFriendly.value) {
+            lastMusicFriendly = ConversationRepo.musicFriendly.value
+            engineIndex = 0
+        }
+        val list = engineCandidates()
+        if (engineIndex >= list.size) engineIndex = list.size - 1
+        return list[engineIndex]
+    }
+
+    private fun advanceEngine(reason: String) {
+        val list = engineCandidates()
+        if (engineIndex < list.size - 1) {
+            engineIndex++
+            pauseStrikes = 0; pipeFailures = 0; quickFailsAfterResume = 0
+            ConversationRepo.message.value = "$reason → เปลี่ยนเป็น: ${list[engineIndex].label}"
+        }
+    }
+
+    private fun updateEngineInfo(e: Engine) {
+        ConversationRepo.engineInfo.value = "Android ${Build.VERSION.RELEASE} • ${e.label}"
+    }
 
     /**
      * อัดเสียงจากไมค์เอง แล้วส่งต่อให้ตัวรู้จำเสียงผ่าน pipe
@@ -343,26 +394,37 @@ class TranslatorService : Service() {
         }
     }
 
-    private fun ensureRecognizer(): SpeechRecognizer? {
+    private fun ensureRecognizer(engine: Engine): SpeechRecognizer? {
+        if (recognizer != null && recognizerEngine != engine) {
+            recognizer?.destroy(); recognizer = null
+        }
         if (recognizer == null) {
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                fail("เครื่องนี้ไม่มีบริการรู้จำเสียง (ติดตั้ง/อัปเดตแอป Google)")
-                return null
-            }
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(listener)
-            }
+            recognizer = if (engine == Engine.ON_DEVICE && Build.VERSION.SDK_INT >= 31) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            } else {
+                if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                    fail("เครื่องนี้ไม่มีบริการรู้จำเสียง (ติดตั้ง/อัปเดตแอป Google)")
+                    return null
+                }
+                SpeechRecognizer.createSpeechRecognizer(this)
+            }.apply { setRecognitionListener(listener) }
+            recognizerEngine = engine
         }
         return recognizer
     }
 
     private fun startListening() {
         if (!running) return
-        val r = ensureRecognizer() ?: return
+        val engine = currentEngine()
+        updateEngineInfo(engine)
+        val r = ensureRecognizer(engine) ?: return
         ConversationRepo.status.value = Status.LISTENING
         ConversationRepo.partial.value = ""
+        musicWasActive = ConversationRepo.musicFriendly.value && audioManager.isMusicActive
+        resumeUsedThisCycle = false
+        cycleStart = System.currentTimeMillis()
         try {
-            if (usePipe()) {
+            if (engine == Engine.ON_DEVICE || engine == Engine.CLOUD_PIPE) {
                 val pfd = startMicPipe()
                 lastWasPipe = pfd != null
                 r.startListening(buildIntent(pfd))
@@ -389,8 +451,26 @@ class TranslatorService : Service() {
     }
 
     private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() { pipeFailures = 0 }
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (!musicWasActive) return
+            val engine = recognizerEngine ?: return
+            scope.launch {
+                delay(400)
+                if (ConversationRepo.status.value != Status.LISTENING || audioManager.isMusicActive) {
+                    pauseStrikes = 0; return@launch
+                }
+                if (engine == Engine.CLOUD_RESUME) {
+                    // ตัวฟังของ Google สั่งพักเพลง -> กดเล่นเพลงต่อให้
+                    for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                        audioManager.dispatchMediaKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_MEDIA_PLAY))
+                    }
+                    resumeUsedThisCycle = true
+                } else if (engine != Engine.CLOUD && ++pauseStrikes >= 2) {
+                    advanceEngine("วิธีนี้ทำให้เพลงหยุด")
+                }
+            }
+        }
+        override fun onBeginningOfSpeech() { pipeFailures = 0; quickFailsAfterResume = 0 }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
@@ -415,16 +495,25 @@ class TranslatorService : Service() {
 
         override fun onError(error: Int) {
             stopMicPipe()
-            // ถ้าเครื่องไม่รองรับการส่งเสียงผ่าน pipe ให้กลับไปใช้แบบเดิม
-            if (lastWasPipe && (error == SpeechRecognizer.ERROR_CLIENT ||
-                    error == SpeechRecognizer.ERROR_AUDIO ||
-                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                    error == SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT)) {
-                if (++pipeFailures >= 3) {
-                    pipeSupported = false
-                    ConversationRepo.message.value =
-                        "เครื่องนี้ไม่รองรับโหมดไม่ขัดเพลงเต็มรูปแบบ เพลงอาจหยุดชั่วขณะตอนเริ่มฟัง"
+            val engine = recognizerEngine
+            // ภาษาไทยยังไม่มีในตัวฟังบนเครื่อง -> สั่งดาวน์โหลด แล้วใช้วิธีอื่นไปก่อน
+            if (engine == Engine.ON_DEVICE && (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)) {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    try { recognizer?.triggerModelDownload(buildIntent()) } catch (_: Exception) {}
                 }
+                onDeviceBroken = true
+                engineIndex = 0
+                ConversationRepo.message.value = "ตัวฟังบนเครื่องยังไม่มีภาษานี้ (สั่งโหลดแล้ว) → ใช้วิธีอื่นไปก่อน"
+            } else if (lastWasPipe && (error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_AUDIO ||
+                    error == SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT)) {
+                if (++pipeFailures >= 3) advanceEngine("เครื่องไม่รองรับวิธีนี้")
+            }
+            // ถ้ากดเล่นเพลงต่อแล้วตัวฟังล้มทันทีซ้ำ ๆ แปลว่าใช้ร่วมกันไม่ได้
+            if (resumeUsedThisCycle && System.currentTimeMillis() - cycleStart < 2500 &&
+                error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                if (++quickFailsAfterResume >= 2) advanceEngine("สั่งเล่นเพลงต่อแล้วตัวฟังหยุด")
             }
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,

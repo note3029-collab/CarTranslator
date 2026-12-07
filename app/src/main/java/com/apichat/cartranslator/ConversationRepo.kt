@@ -23,6 +23,7 @@ object ConversationRepo {
     val message = MutableStateFlow("")
     val speakAloud = MutableStateFlow(true)
     val mode = MutableStateFlow(Mode.AUTO)
+    val offline = MutableStateFlow("")
     /** ไม่ขัดเพลง: ไม่ให้ตัวฟังเสียงไปหยุดเพลง YouTube และลดเสียงเพลงลงแค่ตอนพูดคำแปล */
     val musicFriendly = MutableStateFlow(true)
 

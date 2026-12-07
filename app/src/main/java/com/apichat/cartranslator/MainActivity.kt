@@ -74,6 +74,7 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
     val speak by ConversationRepo.speakAloud.collectAsStateWithLifecycle()
     val mode by ConversationRepo.mode.collectAsStateWithLifecycle()
     val musicFriendly by ConversationRepo.musicFriendly.collectAsStateWithLifecycle()
+    val offline by ConversationRepo.offline.collectAsStateWithLifecycle()
     val active = status == Status.LISTENING || status == Status.SPEAKING || status == Status.PREPARING
 
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
@@ -93,6 +94,10 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
             Switch(checked = speak, onCheckedChange = { ConversationRepo.speakAloud.value = it })
         }
 
+        if (offline.isNotBlank() && active) {
+            Text(offline, color = Color(0xFF90CAF9), fontSize = 14.sp,
+                modifier = Modifier.padding(top = 4.dp))
+        }
         if (message.isNotBlank()) {
             Text(message, color = Color(0xFFFFC107), fontSize = 15.sp,
                 modifier = Modifier.padding(top = 6.dp))

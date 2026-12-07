@@ -41,6 +41,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -112,17 +113,22 @@ class TranslatorService : Service() {
         // เริ่มฟังได้ทันที ระหว่างรอโมเดลออฟไลน์จะใช้การแปลออนไลน์ไปก่อน
         startListening()
         scope.launch {
-            ConversationRepo.message.value = "กำลังโหลดโมเดลแปลออฟไลน์อยู่เบื้องหลัง (ระหว่างนี้ใช้แปลออนไลน์)"
-            try {
-                withTimeout(10 * 60 * 1000L) { prepareTranslators() }
-                offlineReady = true
-                ConversationRepo.message.value = "✓ โมเดลแปลออฟไลน์พร้อมแล้ว"
-                delay(3000)
-                if (ConversationRepo.message.value.startsWith("✓")) ConversationRepo.message.value = ""
-            } catch (e: CancellationException) {
-                if (running) ConversationRepo.message.value = "โหลดโมเดลออฟไลน์ไม่ทัน จะใช้แปลออนไลน์ต่อไป"
-            } catch (e: Exception) {
-                ConversationRepo.message.value = "โหลดโมเดลออฟไลน์ไม่ได้ จะใช้แปลออนไลน์แทน"
+            var attempt = 0
+            while (running && !offlineReady) {
+                attempt++
+                ConversationRepo.offline.value = "⏳ กำลังโหลดโมเดลออฟไลน์ (ครั้งที่ $attempt) • ระหว่างนี้แปลออนไลน์"
+                try {
+                    withTimeout(5 * 60 * 1000L) { prepareTranslators() }
+                    offlineReady = true
+                    ConversationRepo.offline.value = "✓ แปลออฟไลน์พร้อม"
+                } catch (e: CancellationException) {
+                    if (!running) break
+                    ConversationRepo.offline.value = "⚠ โหลดโมเดลออฟไลน์ช้าเกินไป จะลองใหม่"
+                    delay(30_000)
+                } catch (e: Exception) {
+                    ConversationRepo.offline.value = "⚠ โหลดโมเดลออฟไลน์ไม่ได้ (${e.javaClass.simpleName}) จะลองใหม่"
+                    delay(30_000)
+                }
             }
         }
         return START_STICKY
@@ -188,6 +194,8 @@ class TranslatorService : Service() {
     // ---------- แปลภาษา (ML Kit บนเครื่อง) ----------
 
     private suspend fun prepareTranslators() {
+        if (::enToTh.isInitialized) enToTh.close()
+        if (::thToEn.isInitialized) thToEn.close()
         enToTh = Translation.getClient(
             TranslatorOptions.Builder()
                 .setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -458,7 +466,7 @@ class TranslatorService : Service() {
                     startListening()
                 }
             } catch (e: Exception) {
-                ConversationRepo.message.value = "แปลไม่สำเร็จ: ${e.message}"
+                ConversationRepo.message.value = "แปลไม่สำเร็จ: เน็ตหรือบริการแปลขัดข้อง (${e.message?.take(40)})"
                 startListening()
             }
         }
@@ -476,24 +484,39 @@ class TranslatorService : Service() {
 
     private suspend fun translateOnline(text: String, sl: String, tl: String): String =
         withContext(Dispatchers.IO) {
-            val url = URL(
-                "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
-                    "&sl=$sl&tl=$tl&q=" + URLEncoder.encode(text, "UTF-8")
-            )
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5000; readTimeout = 7000
-            }
+            val q = URLEncoder.encode(text, "UTF-8")
+            // 1) Google Translate (บางเครือข่ายโดน Google บล็อก)
             try {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = httpGet(
+                    "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=$sl&tl=$tl&q=$q"
+                )
                 val parts = JSONArray(body).getJSONArray(0)
-                buildString {
-                    for (i in 0 until parts.length()) {
-                        val seg = parts.optJSONArray(i) ?: continue
-                        append(seg.optString(0))
-                    }
-                }.ifBlank { throw IOException("empty") }
-            } finally { conn.disconnect() }
+                val out = buildString {
+                    for (i in 0 until parts.length()) append(parts.optJSONArray(i)?.optString(0) ?: "")
+                }
+                if (out.isNotBlank()) return@withContext out
+            } catch (e: Exception) { /* ลองตัวถัดไป */ }
+            // 2) MyMemory (ฟรี ไม่ต้องใช้ key)
+            val body = httpGet("https://api.mymemory.translated.net/get?q=$q&langpair=$sl%7C$tl")
+            val out = JSONObject(body).getJSONObject("responseData").optString("translatedText")
+            if (out.isBlank()) throw IOException("empty")
+            out
         }
+
+    private fun httpGet(u: String): String {
+        val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 5000; readTimeout = 7000
+            instanceFollowRedirects = false
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+            )
+        }
+        try {
+            if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally { conn.disconnect() }
+    }
 
     private fun fail(msg: String) {
         ConversationRepo.message.value = msg

@@ -76,7 +76,7 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
     val musicFriendly by ConversationRepo.musicFriendly.collectAsStateWithLifecycle()
     val active = status == Status.LISTENING || status == Status.SPEAKING || status == Status.PREPARING
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
         // แถบสถานะ
         Row(verticalAlignment = Alignment.CenterVertically) {
             val (label, color) = when (status) {
@@ -151,14 +151,15 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
                 onClick = { if (active) onStop() else onStart() },
                 modifier = Modifier.weight(1f).height(64.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (active) Color(0xFFC62828) else Color(0xFF2E7D32)
+                    containerColor = if (active) Color(0xFFC62828) else Color(0xFF2E7D32),
+                    contentColor = Color.White
                 )
             ) { Text(if (active) "หยุด" else "เริ่มแปล", fontSize = 22.sp) }
 
             OutlinedButton(
                 onClick = { ConversationRepo.clear() },
                 modifier = Modifier.height(64.dp)
-            ) { Text("ล้าง") }
+            ) { Text("ล้าง", color = Color.White, fontSize = 18.sp) }
         }
     }
 }

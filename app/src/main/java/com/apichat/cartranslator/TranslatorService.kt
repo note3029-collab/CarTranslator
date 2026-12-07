@@ -36,7 +36,14 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -85,6 +92,7 @@ class TranslatorService : Service() {
     private var pipeSupported = true
     private var pipeFailures = 0
     private var lastWasPipe = false
+    @Volatile private var offlineReady = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,16 +109,20 @@ class TranslatorService : Service() {
         muteRecognizerBeep()
         initTts()
 
-        ConversationRepo.status.value = Status.PREPARING
-        ConversationRepo.message.value = "กำลังเตรียมโมเดลแปลภาษา (ครั้งแรกต้องใช้เน็ต ~60MB)…"
-
+        // เริ่มฟังได้ทันที ระหว่างรอโมเดลออฟไลน์จะใช้การแปลออนไลน์ไปก่อน
+        startListening()
         scope.launch {
+            ConversationRepo.message.value = "กำลังโหลดโมเดลแปลออฟไลน์อยู่เบื้องหลัง (ระหว่างนี้ใช้แปลออนไลน์)"
             try {
-                prepareTranslators()
-                ConversationRepo.message.value = ""
-                startListening()
+                withTimeout(10 * 60 * 1000L) { prepareTranslators() }
+                offlineReady = true
+                ConversationRepo.message.value = "✓ โมเดลแปลออฟไลน์พร้อมแล้ว"
+                delay(3000)
+                if (ConversationRepo.message.value.startsWith("✓")) ConversationRepo.message.value = ""
+            } catch (e: CancellationException) {
+                if (running) ConversationRepo.message.value = "โหลดโมเดลออฟไลน์ไม่ทัน จะใช้แปลออนไลน์ต่อไป"
             } catch (e: Exception) {
-                fail("ดาวน์โหลดโมเดลแปลไม่สำเร็จ: ${e.message}")
+                ConversationRepo.message.value = "โหลดโมเดลออฟไลน์ไม่ได้ จะใช้แปลออนไลน์แทน"
             }
         }
         return START_STICKY
@@ -437,7 +449,7 @@ class TranslatorService : Service() {
         }
         scope.launch {
             try {
-                val translated = (if (isThai) thToEn else enToTh).translate(text).await()
+                val translated = translate(text, isThai)
                 ConversationRepo.add(Line(text, translated, fromThai = isThai))
                 ConversationRepo.message.value = ""
                 if (ConversationRepo.speakAloud.value) {
@@ -451,6 +463,37 @@ class TranslatorService : Service() {
             }
         }
     }
+
+    /** ใช้ ML Kit ออฟไลน์ถ้าพร้อม ไม่งั้นใช้ Google Translate ออนไลน์ */
+    private suspend fun translate(text: String, fromThai: Boolean): String {
+        if (offlineReady) {
+            try {
+                return (if (fromThai) thToEn else enToTh).translate(text).await()
+            } catch (e: Exception) { /* ลองออนไลน์ต่อ */ }
+        }
+        return translateOnline(text, if (fromThai) "th" else "en", if (fromThai) "en" else "th")
+    }
+
+    private suspend fun translateOnline(text: String, sl: String, tl: String): String =
+        withContext(Dispatchers.IO) {
+            val url = URL(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
+                    "&sl=$sl&tl=$tl&q=" + URLEncoder.encode(text, "UTF-8")
+            )
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000; readTimeout = 7000
+            }
+            try {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val parts = JSONArray(body).getJSONArray(0)
+                buildString {
+                    for (i in 0 until parts.length()) {
+                        val seg = parts.optJSONArray(i) ?: continue
+                        append(seg.optString(0))
+                    }
+                }.ifBlank { throw IOException("empty") }
+            } finally { conn.disconnect() }
+        }
 
     private fun fail(msg: String) {
         ConversationRepo.message.value = msg

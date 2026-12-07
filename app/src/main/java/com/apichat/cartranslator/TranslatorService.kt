@@ -237,6 +237,7 @@ class TranslatorService : Service() {
         val t = tts
         if (t == null || !ttsReady) { startListening(); return }
         t.language = locale
+        t.setSpeechRate(ConversationRepo.speechRate.value)
         // ลดเสียงเพลงลงชั่วคราวระหว่างพูดคำแปล (ไม่หยุดเพลง) แล้วคืนเสียงเมื่อพูดจบ
         audioManager.requestAudioFocus(duckRequest)
         ConversationRepo.status.value = Status.SPEAKING

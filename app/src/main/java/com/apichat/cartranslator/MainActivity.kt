@@ -75,6 +75,7 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
     val mode by ConversationRepo.mode.collectAsStateWithLifecycle()
     val musicFriendly by ConversationRepo.musicFriendly.collectAsStateWithLifecycle()
     val offline by ConversationRepo.offline.collectAsStateWithLifecycle()
+    val rate by ConversationRepo.speechRate.collectAsStateWithLifecycle()
     val active = status == Status.LISTENING || status == Status.SPEAKING || status == Status.PREPARING
 
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
@@ -119,6 +120,17 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Text("🎵 ไม่ขัดเพลง YouTube", color = Color.White, modifier = Modifier.weight(1f))
             Switch(checked = musicFriendly, onCheckedChange = { ConversationRepo.musicFriendly.value = it })
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("🐢 ความเร็วเสียง ${"%.2f".format(rate)}x", color = Color.White,
+                modifier = Modifier.width(170.dp))
+            Slider(
+                value = rate,
+                onValueChange = { ConversationRepo.speechRate.value = (it * 20).toInt() / 20f },
+                valueRange = 0.4f..1.2f,
+                modifier = Modifier.weight(1f)
+            )
         }
 
         // ข้อความที่กำลังได้ยิน
